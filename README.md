@@ -12,24 +12,30 @@ The color of the session context usage bar tells you when it's worth starting fr
 
 ### Set your own clear point
 
-By default the bar turns yellow at 50% of the context window. Long-context models can rot well before they fill up, so you can move that point to a percentage, a token count, or both:
+By default the bar turns yellow at 50% of the context window. Long-context models can rot well before they fill up, so you can move that point to a percentage, a token count, or both, and set it per model:
 
 | Variable | Meaning | Example |
 | --- | --- | --- |
 | `STATUSLINE_CLEAR_PCT` | percent of the context window | `40` |
 | `STATUSLINE_CLEAR_TOKENS` | tokens in context (`k` / `M` suffixes OK) | `300k` |
+| `STATUSLINE_CLEAR_MODELS` | per-model overrides, comma-separated `name=value` | `sonnet=120k,haiku=60%` |
 
 Set them in the `env` block of `~/.claude/settings.json`:
 
 ```json
 {
   "env": {
-    "STATUSLINE_CLEAR_TOKENS": "300k"
+    "STATUSLINE_CLEAR_TOKENS": "300k",
+    "STATUSLINE_CLEAR_MODELS": "sonnet=120k,haiku=60%"
   }
 }
 ```
 
-With both set, whichever is reached first wins. The color change moves along the bar to match your threshold, and from there it goes orange halfway to full and red 80% of the way. A token threshold bigger than the model's window never fires, so if you switch between window sizes, set a percentage too as a backstop.
+- **Percent and tokens:** set either or both; whichever is reached first wins.
+- **Per model:** each name is matched case-insensitively against the model's id and display name (`opus`, `sonnet`, `claude-haiku-5-5`, …). The first match replaces the percent/token settings for that model. A value ending in `%` is a percent; anything else is a token count.
+- **Smaller windows:** a token threshold at or beyond the current model's context window could never fire, so it's ignored there and the percent threshold (or the 50% default) applies instead. With the example above, a 1M-window model warns at 300k, while an unlisted 200k-window model warns at 50%.
+
+The color change moves along the bar to match your threshold, and from there it goes orange halfway to full and red 80% of the way.
 
 ## Requirements
 

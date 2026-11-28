@@ -47,16 +47,49 @@ ctx_size=$(echo "$input" | jq -r '.context_window.context_window_size // empty')
 # ── clear threshold (configurable) ───────────────────────────
 # The point where the context bar (and the token count under it) turns from
 # cyan to yellow → orange → red, telling you to /clear or /compact before
-# context rot sets in. Set either or both of these, as environment variables
-# (e.g. in the "env" block of ~/.claude/settings.json) or by putting a
-# value after the ":-" on the two lines below:
+# context rot sets in. Set these as environment variables (e.g. in the "env"
+# block of ~/.claude/settings.json) or by putting a value after the ":-" on
+# the lines below:
 #
 #   STATUSLINE_CLEAR_PCT     percent of the context window      e.g. 50
 #   STATUSLINE_CLEAR_TOKENS  tokens in context (k / M allowed)  e.g. 300k
+#   STATUSLINE_CLEAR_MODELS  per-model overrides, comma-separated
+#                            name=value pairs                   e.g. sonnet=120k,haiku=60%
 #
-# With both set, whichever is reached first wins. With neither, 50%.
+# PCT and TOKENS: set either or both; whichever is reached first wins.
+# MODELS: each name is matched (case-insensitively) against the model's id
+# and display name, e.g. "opus", "sonnet", "claude-haiku-5-5". The first
+# match replaces PCT/TOKENS for that model. A value ending in % is a percent;
+# anything else is a token count.
+# Fallback: a token threshold at or beyond the model's window can never fire,
+# so it's ignored there and the percent threshold applies instead. With no
+# usable threshold at all, 50%.
 clear_pct_raw="${STATUSLINE_CLEAR_PCT:-}"
 clear_tokens_raw="${STATUSLINE_CLEAR_TOKENS:-}"
+clear_models_raw="${STATUSLINE_CLEAR_MODELS:-}"
+
+# Per-model override: first name=value pair whose name appears in the model
+# id or display name
+model_id=$(echo "$input" | jq -r '.model.id // empty')
+model_name=$(echo "$input" | jq -r '.model.display_name // empty')
+if [ -n "$clear_models_raw" ]; then
+  model_val=$(printf '%s' "$clear_models_raw" | awk -v id="$model_id" -v nm="$model_name" '{
+    id = tolower(id); nm = tolower(nm)
+    n = split($0, pairs, ",")
+    for (i = 1; i <= n; i++) {
+      eq = index(pairs[i], "="); if (!eq) continue
+      k = tolower(substr(pairs[i], 1, eq - 1)); v = substr(pairs[i], eq + 1)
+      gsub(/^[ \t]+|[ \t]+$/, "", k); gsub(/[ \t]/, "", v)
+      if (k != "" && v != "" && (index(id, k) || index(nm, k))) { print v; exit }
+    }
+  }')
+  if [ -n "$model_val" ]; then
+    case "$model_val" in
+      *%) clear_pct_raw="$model_val"; clear_tokens_raw="" ;;
+      *)  clear_tokens_raw="$model_val"; clear_pct_raw="" ;;
+    esac
+  fi
+fi
 
 # "300k" / "1.2M" / "300,000" → integer tokens; empty if unparseable
 clear_tokens=$(printf '%s' "$clear_tokens_raw" | awk '{
@@ -67,7 +100,15 @@ clear_tokens=$(printf '%s' "$clear_tokens_raw" | awk '{
 # "50" / "50%" / "62.5" → integer permille (0–1000); empty if unparseable
 clear_pm=$(printf '%s' "$clear_pct_raw" | awk '{
   s = $0; gsub(/[ %]/, "", s)
-  if (s ~ /^[0-9]+(\.[0-9]+)?$/ && s > 0 && s <= 100) printf "%d", s * 10 }')
+  if (s !~ /^[0-9]+(\.[0-9]+)?$/) exit
+  s += 0   # force numeric: after gsub, awk would compare "60" <= 100 as strings
+  if (s > 0 && s <= 100) printf "%d", s * 10 }')
+# A token threshold that doesn't fit in this model's window never fires —
+# drop it so the percent threshold (or the 50% default) takes over
+if [ -n "$clear_tokens" ] && [ -n "$ctx_size" ] && [ "$ctx_size" -gt 0 ] 2>/dev/null \
+   && [ "$clear_tokens" -ge "$ctx_size" ]; then
+  clear_tokens=""
+fi
 [ -z "$clear_pm" ] && [ -z "$clear_tokens" ] && clear_pm=500
 
 # Where the threshold sits on the bar, in permille of the context window:
@@ -76,7 +117,6 @@ thresh_pm=1000
 [ -n "$clear_pm" ] && thresh_pm=$clear_pm
 if [ -n "$clear_tokens" ] && [ -n "$ctx_size" ] && [ "$ctx_size" -gt 0 ] 2>/dev/null; then
   tok_pm=$(( clear_tokens * 1000 / ctx_size ))
-  [ "$tok_pm" -gt 1000 ] && tok_pm=1000
   [ "$tok_pm" -lt "$thresh_pm" ] && thresh_pm=$tok_pm
 fi
 
@@ -251,8 +291,11 @@ context_bar() {
 
     # Color: warn from the character containing the threshold onward, so the
     # bar changes color as soon as the threshold is crossed (warn_color is
-    # still cyan until then)
-    if [ "$char_end" -gt "$thresh_eighths" ]; then
+    # still cyan until then). Once past, the bar's leading character is always
+    # warn-colored too, in case the fill stops exactly on the threshold's
+    # character boundary.
+    if [ "$char_end" -gt "$thresh_eighths" ] \
+       || { [ "$past_clear" -eq 1 ] && [ "$fill_eighths" -gt "$char_start" ] && [ "$fill_eighths" -le "$char_end" ]; }; then
       color="$warn_color"
     else
       color="$normal_color"
