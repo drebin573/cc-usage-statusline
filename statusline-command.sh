@@ -42,6 +42,71 @@ cost=$(echo "$input" | jq -r '.cost.total_cost_usd // empty')
 ctx_tokens=$(echo "$input" | jq -r '
   .context_window.current_usage // empty
   | (.input_tokens // 0) + (.cache_creation_input_tokens // 0) + (.cache_read_input_tokens // 0)')
+ctx_size=$(echo "$input" | jq -r '.context_window.context_window_size // empty')
+
+# ── clear threshold (configurable) ───────────────────────────
+# The point where the context bar (and the token count under it) turns from
+# cyan to yellow → orange → red, telling you to /clear or /compact before
+# context rot sets in. Set either or both of these, as environment variables
+# (e.g. in the "env" block of ~/.claude/settings.json) or by putting a
+# value after the ":-" on the two lines below:
+#
+#   STATUSLINE_CLEAR_PCT     percent of the context window      e.g. 50
+#   STATUSLINE_CLEAR_TOKENS  tokens in context (k / M allowed)  e.g. 300k
+#
+# With both set, whichever is reached first wins. With neither, 50%.
+clear_pct_raw="${STATUSLINE_CLEAR_PCT:-}"
+clear_tokens_raw="${STATUSLINE_CLEAR_TOKENS:-}"
+
+# "300k" / "1.2M" / "300,000" → integer tokens; empty if unparseable
+clear_tokens=$(printf '%s' "$clear_tokens_raw" | awk '{
+  s = tolower($0); gsub(/[ ,_]/, "", s); m = 1
+  if (s ~ /k$/) { m = 1000; sub(/k$/, "", s) }
+  else if (s ~ /m$/) { m = 1000000; sub(/m$/, "", s) }
+  if (s ~ /^[0-9]+(\.[0-9]+)?$/ && s * m > 0) printf "%d", s * m }')
+# "50" / "50%" / "62.5" → integer permille (0–1000); empty if unparseable
+clear_pm=$(printf '%s' "$clear_pct_raw" | awk '{
+  s = $0; gsub(/[ %]/, "", s)
+  if (s ~ /^[0-9]+(\.[0-9]+)?$/ && s > 0 && s <= 100) printf "%d", s * 10 }')
+[ -z "$clear_pm" ] && [ -z "$clear_tokens" ] && clear_pm=500
+
+# Where the threshold sits on the bar, in permille of the context window:
+# the earlier of the percent and token thresholds.
+thresh_pm=1000
+[ -n "$clear_pm" ] && thresh_pm=$clear_pm
+if [ -n "$clear_tokens" ] && [ -n "$ctx_size" ] && [ "$ctx_size" -gt 0 ] 2>/dev/null; then
+  tok_pm=$(( clear_tokens * 1000 / ctx_size ))
+  [ "$tok_pm" -gt 1000 ] && tok_pm=1000
+  [ "$tok_pm" -lt "$thresh_pm" ] && thresh_pm=$tok_pm
+fi
+
+# Fill level in permille (from used_percentage, same figure the bar draws)
+used_pm=""
+[ -n "$used" ] && used_pm=$(awk -v p="$used" 'BEGIN{ v = int(p * 10 + 0.5); if (v < 0) v = 0; if (v > 1000) v = 1000; print v }')
+
+# Past the threshold? Compare against the raw numbers, not the bar position,
+# so a token threshold fires on the exact token count.
+past_clear=0
+[ -n "$clear_pm" ] && [ -n "$used_pm" ] && [ "$used_pm" -ge "$clear_pm" ] && past_clear=1
+[ -n "$clear_tokens" ] && [ -n "$ctx_tokens" ] && [ "$ctx_tokens" -ge "$clear_tokens" ] && past_clear=1
+# Token threshold set but window size unknown: can't place it on the bar, so
+# once it fires, color the whole fill.
+[ "$past_clear" -eq 1 ] && [ -n "$used_pm" ] && [ "$used_pm" -lt "$thresh_pm" ] && thresh_pm=0
+
+# Escalate yellow → orange → red across the span from threshold to full:
+# orange halfway there, red 80% of the way (a 50% threshold gives 50/75/90).
+ctx_normal_color="\033[38;5;73m"   # muted cyan
+ctx_warn_color="$ctx_normal_color"
+if [ "$past_clear" -eq 1 ]; then
+  span=$(( 1000 - thresh_pm ))
+  if [ "${used_pm:-0}" -ge $(( thresh_pm + span * 4 / 5 )) ]; then
+    ctx_warn_color="\033[38;5;196m"   # bright red: about to run out
+  elif [ "${used_pm:-0}" -ge $(( thresh_pm + span / 2 )) ]; then
+    ctx_warn_color="\033[38;5;208m"   # orange
+  else
+    ctx_warn_color="\033[38;5;178m"   # yellow/gold: time to clear
+  fi
+fi
 
 # Shorten home dir
 short_cwd=$(echo "$cwd" | sed "s|^$HOME|~|")
@@ -146,40 +211,26 @@ align_lr() {
   printf '%b%s%b' "$left_text" "$padding" "$right_text"
 }
 
-# ── context bar with 50% threshold ────────────────────────────
-# Renders per-character: cyan below 50%, warning color above.
-# Color transition happens at a clean character boundary (no gap).
+# ── context bar with configurable clear threshold ─────────────
+# Renders per-character: cyan before the threshold, warning color from the
+# character that contains it onward. Threshold position and colors come from
+# the "clear threshold" block above.
+# Usage: context_bar <fill_permille> <width>
 context_bar() {
-  pct="$1"
+  fill_pm="$1"
   width="${2:-5}"
-  normal_color="\033[38;5;73m"   # muted cyan
-  empty_color="\033[38;5;238m"
-  threshold=50
+  normal_color="$ctx_normal_color"
+  warn_color="$ctx_warn_color"
 
-  if [ -z "$pct" ]; then
+  if [ -z "$fill_pm" ]; then
     printf '%b' "\033[48;5;238m"
     i=0; while [ "$i" -lt "$width" ]; do printf ' '; i=$((i+1)); done
     printf '%b' "$reset"
     return
   fi
 
-  int_pct=$(printf "%.0f" "$pct")
-  [ "$int_pct" -lt 0 ] 2>/dev/null && int_pct=0
-  [ "$int_pct" -gt 100 ] 2>/dev/null && int_pct=100
-
-  # Pick warning color based on how far past threshold
-  if [ "$int_pct" -ge 90 ]; then
-    warn_color="\033[38;5;196m"   # bright red
-  elif [ "$int_pct" -ge 75 ]; then
-    warn_color="\033[38;5;208m"   # orange
-  elif [ "$int_pct" -ge 50 ]; then
-    warn_color="\033[38;5;178m"   # yellow/gold
-  else
-    warn_color="$normal_color"
-  fi
-
-  fill_eighths=$(( int_pct * width * 8 / 100 ))
-  thresh_eighths=$(( threshold * width * 8 / 100 ))
+  fill_eighths=$(( fill_pm * width * 8 / 1000 ))
+  thresh_eighths=$(( thresh_pm * width * 8 / 1000 ))
 
   # Render character by character (bg color fills gaps behind fractional blocks)
   bar_bg="\033[48;5;238m"
@@ -198,8 +249,10 @@ context_bar() {
       level=0
     fi
 
-    # Color: based on whether this character starts at/after threshold
-    if [ "$char_start" -ge "$thresh_eighths" ]; then
+    # Color: warn from the character containing the threshold onward, so the
+    # bar changes color as soon as the threshold is crossed (warn_color is
+    # still cyan until then)
+    if [ "$char_end" -gt "$thresh_eighths" ]; then
       color="$warn_color"
     else
       color="$normal_color"
@@ -231,7 +284,7 @@ left1_len=${#short_cwd}
 
 sep="${sep_color}·${reset}"
 
-bar_ctx=$(context_bar "$used" "$bar_w")
+bar_ctx=$(context_bar "$used_pm" "$bar_w")
 bar_5h=$(progress_bar "$rate_5h" "$muted_magenta" "$bar_w")
 bar_7d=$(progress_bar "$rate_7d" "$muted_orange" "$bar_w")
 
@@ -310,7 +363,7 @@ cell() {
 # visible width of a cell = max(text length, bar_w)
 cellvis() { _l=${#1}; [ "$_l" -ge "$bar_w" ] && printf '%s' "$_l" || printf '%s' "$bar_w"; }
 
-right2="$(cell "$ctx_str" "$muted_cyan") $(cell "$renew_str" "$muted_magenta") $(cell "$cost_str" "$muted_gold")"
+right2="$(cell "$ctx_str" "$ctx_warn_color") $(cell "$renew_str" "$muted_magenta") $(cell "$cost_str" "$muted_gold")"
 right2_len=$(( $(cellvis "$ctx_str") + 1 + $(cellvis "$renew_str") + 1 + $(cellvis "$cost_str") ))
 
 line2=$(align_lr "$left2" "$right2" "$left2_len" "$right2_len")

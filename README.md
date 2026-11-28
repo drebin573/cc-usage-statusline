@@ -8,7 +8,28 @@ A clean status line for [Claude Code](https://claude.com/claude-code) that puts 
 
 ## The context bar tells you when to clear
 
-The color of the session context usage bar tells you when it's worth starting fresh. If you start to see yellow on the context usage bar, run `/compact` to summarize and shrink the context, or `/clear` to start a clean session before response quality starts to slip. If you see red, your context window is about to run out! The token count under the bar shows the same thing as a number.
+The color of the session context usage bar tells you when it's worth starting fresh. If you start to see yellow on the context usage bar, run `/compact` to summarize and shrink the context, or `/clear` to start a clean session before response quality starts to slip. If you see red, your context window is about to run out! The token count under the bar shows the same thing as a number, and changes color along with the bar.
+
+### Set your own clear point
+
+By default the bar turns yellow at 50% of the context window. Long-context models can rot well before they fill up, so you can move that point to a percentage, a token count, or both:
+
+| Variable | Meaning | Example |
+| --- | --- | --- |
+| `STATUSLINE_CLEAR_PCT` | percent of the context window | `40` |
+| `STATUSLINE_CLEAR_TOKENS` | tokens in context (`k` / `M` suffixes OK) | `300k` |
+
+Set them in the `env` block of `~/.claude/settings.json`:
+
+```json
+{
+  "env": {
+    "STATUSLINE_CLEAR_TOKENS": "300k"
+  }
+}
+```
+
+With both set, whichever is reached first wins. The color change moves along the bar to match your threshold, and from there it goes orange halfway to full and red 80% of the way. A token threshold bigger than the model's window never fires, so if you switch between window sizes, set a percentage too as a backstop.
 
 ## Requirements
 
@@ -69,4 +90,4 @@ Remove the `statusLine` key from `~/.claude/settings.json` and delete `~/.claude
 
 ## Customization
 
-Open `statusline-command.sh` and edit the `# ── colors ──` block to change colors (values are 256-color ANSI codes), or change `bar_w=5` to make the progress bars wider or narrower. Or ask Claude Code to help you customize it to your heart's content!
+Open `statusline-command.sh` and edit the `# ── colors ──` block to change colors (values are 256-color ANSI codes), or change `bar_w=5` to make the progress bars wider or narrower. The clear threshold defaults also live in the script, but the environment variables above survive reinstalling. Or ask Claude Code to help you customize it to your heart's content!
