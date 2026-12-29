@@ -251,6 +251,20 @@ align_lr() {
   printf '%b%s%b' "$left_text" "$padding" "$right_text"
 }
 
+# Visible length in characters (dash's ${#var} counts bytes)
+vlen() { jq -rn --arg s "$1" '$s | length'; }
+
+# Shorten text to a maximum width, marking the cut with "…"
+# Usage: fit <text> <max> <start|end>   (which side gets cut off)
+fit() {
+  jq -rn --arg s "$1" --argjson m "$2" --arg side "$3" '
+    if ($s | length) <= $m then $s
+    elif $m < 1 then ""
+    elif $m == 1 then "…"
+    elif $side == "start" then "…" + $s[-($m - 1):]
+    else $s[:$m - 1] + "…" end'
+}
+
 # ── context bar with configurable clear threshold ─────────────
 # Renders per-character: cyan before the threshold, warning color from the
 # character that contains it onward. Threshold position and colors come from
@@ -322,9 +336,6 @@ context_bar() {
 # ── line 1: cwd + progress bars ──────────────────────────────
 bar_w=5
 
-left1="${muted_blue}${short_cwd}${reset}"
-left1_len=${#short_cwd}
-
 sep="${sep_color}·${reset}"
 
 bar_ctx=$(context_bar "$used_pm" "$bar_w")
@@ -335,27 +346,14 @@ right1="${bar_ctx} ${bar_5h} ${bar_7d}"
 # Visible length: 3 bars × width + 2 spaces
 right1_len=$(( bar_w * 3 + 2 ))
 
+# Left side gets whatever the bars leave; long paths keep their end
+short_cwd=$(fit "$short_cwd" $(( cols - right1_len - 1 )) start)
+left1="${muted_blue}${short_cwd}${reset}"
+left1_len=$(vlen "$short_cwd")
+
 line1=$(align_lr "$left1" "$right1" "$left1_len" "$right1_len")
 
 # ── line 2: repo link + branch ··· bar-aligned metrics ──────
-left2=""
-left2_len=0
-
-if [ -n "$repo_name" ] && [ -n "$repo_https" ]; then
-  # OSC 8 clickable hyperlink
-  link="\033]8;;${repo_https}\033\\${muted_teal}${repo_name}${reset}\033]8;;\033\\"
-  left2="${link}"
-  left2_len=${#repo_name}
-else
-  left2="${dim}no remote${reset}"
-  left2_len=9
-fi
-
-if [ -n "$git_branch" ]; then
-  left2="${left2} ${sep} ${muted_green}${git_branch}${reset}"
-  left2_len=$(( left2_len + 3 + ${#git_branch} ))
-fi
-
 # Right side: three values aligned vertically under the line-1 bars —
 #   context tokens (under context bar) · 5h renewal (under 5h bar) · cost (under 7d bar)
 
@@ -408,6 +406,47 @@ cellvis() { _l=${#1}; [ "$_l" -ge "$bar_w" ] && printf '%s' "$_l" || printf '%s'
 
 right2="$(cell "$ctx_str" "$ctx_warn_color") $(cell "$renew_str" "$muted_magenta") $(cell "$cost_str" "$muted_gold")"
 right2_len=$(( $(cellvis "$ctx_str") + 1 + $(cellvis "$renew_str") + 1 + $(cellvis "$cost_str") ))
+
+# Left side gets whatever the metrics leave. Repo and branch share it: a short
+# one keeps its full name, and if both are long they get half each.
+repo_text="${repo_name:-no remote}"
+repo_len=$(vlen "$repo_text"); branch_len=$(vlen "$git_branch")
+avail=$(( cols - right2_len - 1 ))
+if [ -n "$git_branch" ]; then
+  avail=$(( avail - 3 ))   # " · "
+  if [ $(( repo_len + branch_len )) -gt "$avail" ]; then
+    half=$(( avail / 2 ))
+    if [ "$branch_len" -le "$half" ]; then
+      repo_text=$(fit "$repo_text" $(( avail - branch_len )) start)
+    elif [ "$repo_len" -le "$half" ]; then
+      git_branch=$(fit "$git_branch" $(( avail - repo_len )) end)
+    else
+      repo_text=$(fit "$repo_text" $(( avail - half )) start)
+      git_branch=$(fit "$git_branch" "$half" end)
+    fi
+  fi
+else
+  repo_text=$(fit "$repo_text" "$avail" start)
+fi
+repo_len=$(vlen "$repo_text"); branch_len=$(vlen "$git_branch")
+
+left2=""
+left2_len=0
+
+if [ -n "$repo_name" ] && [ -n "$repo_https" ]; then
+  # OSC 8 clickable hyperlink
+  link="\033]8;;${repo_https}\007${muted_teal}${repo_text}${reset}\033]8;;\007"
+  left2="${link}"
+  left2_len=$repo_len
+else
+  left2="${dim}${repo_text}${reset}"
+  left2_len=$repo_len
+fi
+
+if [ -n "$git_branch" ]; then
+  left2="${left2} ${sep} ${muted_green}${git_branch}${reset}"
+  left2_len=$(( left2_len + 3 + $branch_len ))
+fi
 
 line2=$(align_lr "$left2" "$right2" "$left2_len" "$right2_len")
 
